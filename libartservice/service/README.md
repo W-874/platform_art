@@ -89,6 +89,21 @@ Options are (from the highest to the lowest):
     (e.g., for app install).
 -   `PRIORITY_BACKGROUND`: Indicates that the operation runs in background.
 
+### Axion background verification compensation
+
+On this branch ART's existing scheduled `bg-dexopt` job may make one bounded
+verification pass after the main pass. It tries at most five packages, in ART's
+own package order, whose installed primary dex failed profile-guided dexopt.
+It uses `verify` at background priority and never forces recompilation or a
+downgrade. It does not rerun successful work, retry secondary-only failures,
+change the job cadence, or affect manual or post-reboot dexopt.
+
+The pass shares ART's job cancellation and storage threshold. Before each
+package it also checks that the device is non-interactive, charging with at
+least 20% battery, below moderate thermal pressure, and not in a call audio
+mode. Set the global setting `ax_compensate_dexopt_enabled` to `0` to disable it. Successful
+fallback artifacts use the reason `compensate_dexopt`.
+
 ### Compilation reasons
 
 A compilation reason is a string that determines the default

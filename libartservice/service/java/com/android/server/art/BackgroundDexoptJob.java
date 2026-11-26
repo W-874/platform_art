@@ -125,7 +125,7 @@ public class BackgroundDexoptJob implements ArtServiceJobInterface {
             @NonNull BackgroundDexoptJobService jobService, @NonNull JobParameters params) {
         JobType jobType = JobType.fromJobId(params.getJobId());
         long jobStartedAtMillis = SystemClock.elapsedRealtime();
-        start(jobType).thenAcceptAsync(result -> {
+        start(jobType, true /* scheduled */).thenAcceptAsync(result -> {
             boolean wantsReschedule = false;
 
             if (jobType == JobType.BG_DEXOPT) {
@@ -233,17 +233,24 @@ public class BackgroundDexoptJob implements ArtServiceJobInterface {
     }
 
     @NonNull
-    public synchronized CompletableFuture<Result> start(@NonNull JobType jobType) {
+    public CompletableFuture<Result> start(@NonNull JobType jobType) {
+        return start(jobType, false /* scheduled */);
+    }
+
+    @NonNull
+    private synchronized CompletableFuture<Result> start(@NonNull JobType jobType,
+            boolean scheduled) {
         if (mRunningJob != null) {
             AsLog.i("Job is already running");
             return mRunningJob;
         }
 
-        mCancellationSignal = new CancellationSignal();
+        CancellationSignal cancellationSignal = new CancellationSignal();
+        mCancellationSignal = cancellationSignal;
         mLastStopReason = Optional.empty();
         mRunningJob = new CompletableFuture().supplyAsync(() -> {
             try (var tracing = new Utils.TracingWithTimingLogging(AsLog.getTag(), "jobExecution")) {
-                return run(jobType, mCancellationSignal);
+                return run(jobType, cancellationSignal, scheduled);
             } catch (RuntimeException e) {
                 AsLog.wtf("Fatal error", e);
                 return new FatalErrorResult();
@@ -273,8 +280,8 @@ public class BackgroundDexoptJob implements ArtServiceJobInterface {
     }
 
     @NonNull
-    private CompletedResult run(
-            @NonNull JobType jobType, @NonNull CancellationSignal cancellationSignal) {
+    private CompletedResult run(@NonNull JobType jobType,
+            @NonNull CancellationSignal cancellationSignal, boolean scheduled) {
         // Create callbacks to time each pass.
         Map<Integer, Long> startTimeMsByPass = new HashMap<>();
         Map<Integer, Long> durationMsByPass = new HashMap<>();
@@ -293,9 +300,17 @@ public class BackgroundDexoptJob implements ArtServiceJobInterface {
         }
 
         Map<Integer, DexoptResult> dexoptResultByPass;
+        boolean compensationCancelled = false;
         try (var snapshot = mInjector.getPackageManagerLocal().withFilteredSnapshot()) {
             dexoptResultByPass = mInjector.getArtManagerLocal().dexoptPackages(snapshot,
                     jobType.getReason(), cancellationSignal, Runnable::run, progressCallbacks);
+            if (scheduled && jobType == JobType.BG_DEXOPT && !cancellationSignal.isCanceled()) {
+                DexoptResult mainResult = dexoptResultByPass.get(ArtFlags.PASS_MAIN);
+                if (mainResult != null && mainResult.getFinalStatus() == DexoptResult.DEXOPT_FAILED) {
+                    mInjector.runCompensation(snapshot, mainResult, cancellationSignal);
+                    compensationCancelled = cancellationSignal.isCanceled();
+                }
+            }
         }
 
         // For simplicity, we don't support cancelling the following operation in the middle.
@@ -314,7 +329,7 @@ public class BackgroundDexoptJob implements ArtServiceJobInterface {
             }
             cleanupLegacyDexoptFiles();
         }
-        return CompletedResult.create(dexoptResultByPass, durationMsByPass);
+        return CompletedResult.create(dexoptResultByPass, durationMsByPass, compensationCancelled);
     }
 
     private void cleanupLegacyDexoptFiles() {
@@ -356,17 +371,18 @@ public class BackgroundDexoptJob implements ArtServiceJobInterface {
     static abstract class CompletedResult extends Result {
         abstract @NonNull Map<Integer, DexoptResult> dexoptResultByPass();
         abstract @NonNull Map<Integer, Long> durationMsByPass();
+        abstract boolean compensationCancelled();
 
         @NonNull
         static CompletedResult create(@NonNull Map<Integer, DexoptResult> dexoptResultByPass,
-                @NonNull Map<Integer, Long> durationMsByPass) {
+                @NonNull Map<Integer, Long> durationMsByPass, boolean compensationCancelled) {
             return new AutoValue_BackgroundDexoptJob_CompletedResult(
                     Collections.unmodifiableMap(dexoptResultByPass),
-                    Collections.unmodifiableMap(durationMsByPass));
+                    Collections.unmodifiableMap(durationMsByPass), compensationCancelled);
         }
 
         public boolean isCancelled() {
-            return dexoptResultByPass().values().stream().anyMatch(
+            return compensationCancelled() || dexoptResultByPass().values().stream().anyMatch(
                     result -> result.getFinalStatus() == DexoptResult.DEXOPT_CANCELLED);
         }
     }
@@ -442,6 +458,12 @@ public class BackgroundDexoptJob implements ArtServiceJobInterface {
         @NonNull
         public JobScheduler getJobScheduler() {
             return Objects.requireNonNull(mContext.getSystemService(JobScheduler.class));
+        }
+
+        void runCompensation(PackageManagerLocal.FilteredSnapshot snapshot, DexoptResult mainResult,
+                CancellationSignal cancellationSignal) {
+            AxCompensateDexopt.run(mContext, mArtManagerLocal, snapshot, mainResult,
+                    cancellationSignal);
         }
     }
 }

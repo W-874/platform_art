@@ -24,6 +24,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static org.mockito.Mockito.any;
 import static org.mockito.Mockito.anyBoolean;
 import static org.mockito.Mockito.anyInt;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.eq;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
@@ -410,6 +411,45 @@ public class BackgroundDexoptJobTest {
         assertThat(mJobFinishedCalled.tryAcquire(TIMEOUT_SEC, TimeUnit.SECONDS)).isTrue();
 
         verify(mJobService).jobFinished(any(), eq(true) /* wantsReschedule */);
+    }
+
+    @Test
+    public void testScheduledCompensationSharesJobCancellation() throws Exception {
+        DexoptResult mainResult = createDexoptResultWithStatus(DexoptResult.DEXOPT_FAILED);
+        mDexoptResultByPass.put(ArtFlags.PASS_MAIN, mainResult);
+        when(mPackageManagerLocal.withFilteredSnapshot()).thenReturn(mSnapshot1);
+        var cancellation = ArgumentCaptor.forClass(CancellationSignal.class);
+        when(mArtManagerLocal.dexoptPackages(
+                     same(mSnapshot1), eq(ReasonMapping.REASON_BG_DEXOPT), cancellation.capture(),
+                     any(), any()))
+                .thenReturn(mDexoptResultByPass);
+        doAnswer(invocation -> {
+            invocation.<CancellationSignal>getArgument(2).cancel();
+            return null;
+        }).when(mInjector).runCompensation(same(mSnapshot1), same(mainResult), any());
+        when(mJobParameters.getJobId()).thenReturn(BG_DEXOPT.getJobId());
+
+        mBackgroundDexoptJob.onStartJob(mJobService, mJobParameters);
+        assertThat(mJobFinishedCalled.tryAcquire(TIMEOUT_SEC, TimeUnit.SECONDS)).isTrue();
+
+        verify(mInjector).runCompensation(same(mSnapshot1), same(mainResult),
+                same(cancellation.getValue()));
+        verify(mArtManagerLocal, never()).cleanup(any());
+        verify(mJobService).jobFinished(same(mJobParameters), eq(true));
+    }
+
+    @Test
+    public void testManualDexoptDoesNotCompensate() {
+        mDexoptResultByPass.put(ArtFlags.PASS_MAIN,
+                createDexoptResultWithStatus(DexoptResult.DEXOPT_FAILED));
+        when(mPackageManagerLocal.withFilteredSnapshot()).thenReturn(mSnapshot1, mSnapshot2);
+        when(mArtManagerLocal.dexoptPackages(any(), any(), any(), any(), any()))
+                .thenReturn(mDexoptResultByPass);
+
+        assertThat(Utils.getFuture(mBackgroundDexoptJob.start(BG_DEXOPT)))
+                .isInstanceOf(CompletedResult.class);
+
+        verify(mInjector, never()).runCompensation(any(), any(), any());
     }
 
     private DexoptResult createDexoptResultWithStatus(@DexoptResultStatus int status) {
